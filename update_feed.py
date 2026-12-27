@@ -81,6 +81,9 @@ def load_prices(tickers):
             return t, None
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         out = dict(pool.map(one, sorted(tickers)))
+    missing = [t for t, v in out.items() if not v]
+    if len(missing) > 0.05 * len(out) or "SPY" in missing:
+        raise SystemExit(f"{len(missing)} of {len(out)} prices missing; feed.json was left unchanged.")
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     json.dump(out, open(cache, "w"))
     return {k: v for k, v in out.items() if v}
