@@ -100,6 +100,16 @@ def score(rows, prices):
         a, b = by_day[t].get(cal[start]), by_day[t].get(cal[start + n - 1])
         return b[3] / (a[1] * a[3] / a[2]) - 1 if a and b else None
 
+    def until(t, i, j):                           # open of session i -> open of session j, or the last close
+        if j is None:
+            return change(t, i, len(cal) - i)
+        a, b = by_day[t].get(cal[i]), by_day[t].get(cal[j])
+        return (b[1] * b[3] / b[2]) / (a[1] * a[3] / a[2]) - 1 if a and b else None
+
+    sales = collections.defaultdict(set)          # ticker -> days a filing made a sale of it public
+    for r in rows:
+        if r["source_kind"] == "278-T" and r["t"] and r["type"].startswith("Sale"):
+            sales[r["t"]].add(r["pub"])
     top = collections.defaultdict(dict)
     for r in rows:
         if r["source_kind"] == "278-T" and r["t"] in prices and r["type"] == "Purchase":
@@ -107,6 +117,8 @@ def score(rows, prices):
     pubs = sorted(p for p in top if len(top[p]) >= MIN_BUYS)
     groups = {"large": lambda m: m >= LARGE, "small": lambda m: 0 < m < LARGE}
     out = {g: {} for g in groups}
+    history = {p: {"published": p, "entry": cal[bisect.bisect_right(cal, p)], "groups": {}}
+               for p in pubs if bisect.bisect_right(cal, p) < len(cal)}
     for days, n in HORIZONS.items():
         acc = {g: {"hit": [], "ctl": [], "gain": [], "n": 0} for g in groups}
         for p in pubs:
@@ -133,13 +145,51 @@ def score(rows, prices):
                                 "filings": len(a["hit"]), "buys": a["n"],
                                 "middle": round(100 * st.median(gains), 1),
                                 "worst": round(100 * gains[len(gains) // 10], 1)}
-    return out, cal
+    # What each past alert made: equal parts of every stock in it, bought at the next open.
+    for p, h in history.items():
+        i = bisect.bisect_right(cal, p)
+        for g, ok in groups.items():
+            names = [t for t, m in top[p].items() if ok(m)]
+            if len(names) < 5:
+                continue
+            res = {}
+            for label, n in [*HORIZONS.items(), ("now", len(cal) - i)]:
+                spy = change("SPY", i, n)
+                gains = {t: c for t in names if (c := change(t, i, n)) is not None}
+                if spy is None or not gains:
+                    continue
+                others = [c for t in prices if t != "SPY" and t not in top[p] and (c := change(t, i, n)) is not None]
+                lo, hi = min(gains, key=gains.get), max(gains, key=gains.get)
+                res[label] = {"gain": round(100 * st.mean(gains.values()), 2), "market": round(100 * spy, 2),
+                              "others": round(100 * st.mean(others), 2),
+                              "stocks": len(gains), "rose": sum(c > 0 for c in gains.values()),
+                              "best": hi, "bestGain": round(100 * gains[hi], 1),
+                              "worst": lo, "worstGain": round(100 * gains[lo], 1)}
+            # "sold": each stock is sold at the next open after a later filing shows him selling it.
+            exits = {}
+            for t in names:
+                j = next((bisect.bisect_right(cal, q) for q in sorted(sales[t]) if q > p), None)
+                exits[t] = j if j is not None and j < len(cal) else None
+            gains = {t: c for t in names if (c := until(t, i, exits[t])) is not None}
+            closed = sum(exits[t] is not None for t in gains)
+            if closed:
+                rest = [t for t in prices if t != "SPY" and t not in top[p]]
+                typical = {j: st.mean(c for t in rest if (c := until(t, i, j)) is not None) for j in set(exits.values())}
+                lo, hi = min(gains, key=gains.get), max(gains, key=gains.get)
+                res["sold"] = {"gain": round(100 * st.mean(gains.values()), 2),
+                               "market": round(100 * st.mean(until("SPY", i, exits[t]) for t in gains), 2),
+                               "others": round(100 * st.mean(typical[exits[t]] for t in gains), 2),
+                               "stocks": len(gains), "rose": sum(c > 0 for c in gains.values()), "closed": closed,
+                               "best": hi, "bestGain": round(100 * gains[hi], 1),
+                               "worst": lo, "worstGain": round(100 * gains[lo], 1)}
+            h["groups"][g] = res
+    return out, cal, sorted(history.values(), key=lambda h: h["published"], reverse=True)
 
 
 def main():
     rows = load_trades()
     prices = load_prices({r["t"] for r in rows if r["t"]} | {"SPY"})
-    scores, cal = score(rows, prices)
+    scores, cal, history = score(rows, prices)
     filings = []
     recent = collections.defaultdict(list)
     for r in rows:
@@ -148,14 +198,17 @@ def main():
     for url, rs in sorted(recent.items(), key=lambda x: x[1][0]["pub"], reverse=True)[:8]:
         i = bisect.bisect_right(cal, rs[0]["pub"])
         entry = dt.date.fromisoformat(cal[i]) if i < len(cal) else dt.date.fromisoformat(rs[0]["pub"]) + dt.timedelta(1)
+        # Price at the first open after the filing became public, for "since public" in the app.
+        opens = {t: round(d[1], 4) for t in {r["t"] for r in rs} if t in prices and i < len(cal)
+                 for d in prices[t]["d"] if d[0] == cal[i]}
         trades = [{"ticker": r["t"], "name": (prices.get(r["t"]) or {}).get("name") or r["description"],
                    "kind": r["instrument_type"], "buy": r["type"] == "Purchase", "date": r["date"],
                    "mid": r["mid"]} for r in rs]
         filings.append({"id": re.search(r"Index/([0-9A-F]{32})", url)[1], "published": rs[0]["pub"],
                         "windowEnds": (entry + dt.timedelta(30)).isoformat(), "pdf": urllib.parse.quote(url, safe=":/$%+()"),
-                        "trades": sorted(trades, key=lambda t: (-t["mid"], t["name"]))})
+                        "opens": opens, "trades": sorted(trades, key=lambda t: (-t["mid"], t["name"]))})
     feed = {"version": 1, "generated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "pricesThrough": cal[-1], "scores": scores, "filings": filings}
+            "pricesThrough": cal[-1], "scores": scores, "history": history, "filings": filings}
     if len(filings) < 5 or "30" not in scores["large"]:
         raise SystemExit("Result looks incomplete; feed.json was left unchanged.")
     os.makedirs(os.path.dirname(os.path.abspath(OUT)), exist_ok=True)
