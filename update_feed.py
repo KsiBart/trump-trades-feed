@@ -7,7 +7,7 @@ import bisect, collections, concurrent.futures, csv, datetime as dt, io, json, o
 import statistics as st, sys, time, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "App", "Resources", "feed.json")
+OUT = sys.argv[1] if len(sys.argv) > 1 and __name__ == "__main__" else os.path.join(HERE, "..", "App", "Resources", "feed.json")
 RAW = "https://raw.githubusercontent.com/tbrown034/open-cabinet/main/"
 HORIZONS = {"7": 5, "30": 21, "90": 63}          # calendar days shown -> trading sessions
 LARGE = 75_000                                    # range midpoint: $50,001 and up
@@ -43,10 +43,11 @@ def published(url):
     return dt.date.fromordinal(int(m[1], 16) - 1721425).isoformat()
 
 
-def load_trades():
+def load_trades(only="Trump, Donald J."):
+    """Rows of one official, or of all of them with None."""
     text = fetch(RAW + "public/data/all-transactions.csv").decode()
     lines = [l for l in io.StringIO(text) if not l.startswith("#")]
-    rows = [r for r in csv.DictReader(lines) if r["official_name"] == "Trump, Donald J."]
+    rows = [r for r in csv.DictReader(lines) if only in (None, r["official_name"])]
     known, sec = collections.defaultdict(collections.Counter), {}
     for r in rows:
         if r["resolved_ticker"]:
@@ -59,12 +60,12 @@ def load_trades():
         if r["instrument_type"] == "common_stock":
             t = r["resolved_ticker"] or (known[n].most_common(1)[0][0] if n in known else sec.get(n, ""))
         r["t"] = t.replace(".", "-").upper()
-        r["mid"] = int(r["amount_midpoint"])
+        r["mid"] = int(r["amount_midpoint"] or 0)
     return rows
 
 
-def load_prices(tickers):
-    cache = os.path.join(HERE, ".cache", f"prices-{dt.date.today()}.json")
+def load_prices(tickers, label="prices", allowed=0.05):
+    cache = os.path.join(HERE, ".cache", f"{label}-{dt.date.today()}.json")
     if os.path.exists(cache):
         return {k: v for k, v in json.load(open(cache)).items() if v}
     a = int(time.mktime(FIRST_PRICE.timetuple()))
@@ -82,7 +83,7 @@ def load_prices(tickers):
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         out = dict(pool.map(one, sorted(tickers)))
     missing = [t for t, v in out.items() if not v]
-    if len(missing) > 0.05 * len(out) or "SPY" in missing:
+    if len(missing) > allowed * len(out) or "SPY" in missing:
         raise SystemExit(f"{len(missing)} of {len(out)} prices missing; feed.json was left unchanged.")
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     json.dump(out, open(cache, "w"))

@@ -1,0 +1,228 @@
+"""Builds reports.json: every stock trade report of the president, the cabinet and the House this year.
+
+House: yearly index and PDFs of the Clerk of the House, read by column position (pdfplumber).
+President and cabinet: Open Cabinet (MIT), parsed from OGE Form 278-T. Prices: Yahoo Finance.
+Run after update_feed.py, whose feed.json holds the scores:  python3 -I reports.py [output path]
+"""
+import bisect, collections, concurrent.futures, datetime as dt, io, json, os, re, statistics as st, sys, zipfile
+import urllib.error, urllib.request
+import xml.etree.ElementTree as ET
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import update_feed as uf
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "reports.json")
+READ = os.path.join(HERE, "house.json")            # House reports already read, so each PDF is fetched once
+READER = 1                                        # raise it when read_pdf changes, to read them all again
+CLERK = "https://disclosures-clerk.house.gov/public_disc/"
+WINDOW = 90                                       # days of reports whose trades the app and site show
+LOWS = [1, 1_001, 15_001, 50_001, 100_001, 250_001, 500_001, 1_000_001, 5_000_001, 25_000_001, 50_000_001]
+MIDS = [500, 8_000, 32_500, 75_000, 175_000, 375_000, 750_000, 3_000_000, 15_000_000, 37_500_000, 75_000_000]
+STATES = dict(s.split(":") for s in (
+    "AL:Alabama AK:Alaska AZ:Arizona AR:Arkansas CA:California CO:Colorado CT:Connecticut DE:Delaware FL:Florida GA:Georgia "
+    "HI:Hawaii ID:Idaho IL:Illinois IN:Indiana IA:Iowa KS:Kansas KY:Kentucky LA:Louisiana ME:Maine MD:Maryland "
+    "MA:Massachusetts MI:Michigan MN:Minnesota MS:Mississippi MO:Missouri MT:Montana NE:Nebraska NV:Nevada NH:New_Hampshire "
+    "NJ:New_Jersey NM:New_Mexico NY:New_York NC:North_Carolina ND:North_Dakota OH:Ohio OK:Oklahoma OR:Oregon PA:Pennsylvania "
+    "RI:Rhode_Island SC:South_Carolina SD:South_Dakota TN:Tennessee TX:Texas UT:Utah VT:Vermont VA:Virginia WA:Washington "
+    "WV:West_Virginia WI:Wisconsin WY:Wyoming DC:Washington_DC PR:Puerto_Rico GU:Guam VI:Virgin_Islands AS:American_Samoa "
+    "MP:Northern_Mariana_Islands").split())
+
+
+def get(url):
+    """Bytes, or None when the page does not exist."""
+    return uf.fetch(url)
+
+
+def iso(us):
+    return dt.datetime.strptime(us, "%m/%d/%Y").date().isoformat()
+
+
+def days(a, b):
+    return (dt.date.fromisoformat(b) - dt.date.fromisoformat(a)).days
+
+
+def dotted(name):
+    name = re.sub(r"\b(Hon|Mr|Mrs|Ms|Dr)\b\.?", "", name)
+    return re.sub(r" ([A-Z]) ", r" \1. ", re.sub(r"\s+", " ", name).strip())
+
+
+def read_pdf(data):
+    """The rows of one electronic report, or None if any part of it does not add up."""
+    import pdfplumber
+    rows, tags, edge = [], 0, None
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        for page in pdf.pages:
+            words = page.extract_words(extra_attrs=["size"], keep_blank_chars=False)
+            head = {w["text"]: w for w in reversed(words) if 9.2 < w["size"] < 9.6}
+            if {"Owner", "Asset", "Transaction", "Notification", "Amount", "Cap."} <= head.keys():
+                edge = [head[k]["x0"] - 3 for k in ("Owner", "Asset", "Transaction", "Date", "Notification", "Amount", "Cap.")]
+                edge[3] = min(w["x0"] for w in words if w["text"] == "Date" and 9.2 < w["size"] < 9.6) - 3
+                top = head["Asset"]["top"]
+            else:
+                top = 0
+            if edge is None:
+                continue
+            end = min((w["top"] for w in words if w["text"] == "*" and w["x0"] < edge[0]), default=None)     # the note that closes the table
+            gone = [w["top"] for a, b, w in zip(words, words[1:], words[2:]) if w["text"] == "Deleted" and 8.3 < w["size"] < 8.8
+                    and a["text"].startswith("F\0") and b["text"].startswith("S\0")]        # "Filing Status: Deleted"
+            lines = collections.defaultdict(list)
+            for w in words:
+                if top + 5 < w["top"] < (end or 9e9) and 8.8 < w["size"] < 9.15:      # table text; the notes under a row are smaller
+                    lines[round(w["top"])].append(w)
+            for y in sorted([*lines, *gone]):
+                if y in gone:
+                    rows[-1]["deleted"] = True
+                    continue
+                line = sorted(lines[y], key=lambda w: w["x0"])
+                cell = collections.defaultdict(list)
+                for w in line:
+                    cell[bisect.bisect_right(edge, w["x0"])].append(w["text"])
+                if re.fullmatch(r"\d\d/\d\d/\d{4}", " ".join(cell[4])):
+                    rows.append(collections.defaultdict(list))
+                if rows:
+                    for k, v in cell.items():
+                        rows[-1][k] += v
+            if end is not None:
+                break
+    out = []
+    for r in rows:
+        if r.pop("deleted", False):
+            continue
+        owner, asset, kind, day, _, size = (" ".join(r[k]) for k in range(1, 7))
+        tag = re.search(r"\[([A-Z]{2})\]", asset)
+        low = re.match(r"\$([\d,]+)", size)
+        low = int(low[1].replace(",", "")) if low else 1_000_001 if "Over $1,000,000" in size else None
+        side = {"P": "buy", "S": "sell", "S (partial)": "sell", "E": "swap"}.get(kind)
+        if not tag or not low or not side or owner not in ("", "SP", "DC", "JT") or len(re.findall(r"\[[A-Z]{2}\]", asset)) != 1:
+            return None
+        low = 1_001 if low == 1_000 and "-" in size else low          # a few people write exact amounts instead of a range
+        name = asset[:tag.start()].strip()
+        ticker = re.search(r"\(([A-Z][A-Z0-9.\-/]{0,6})\)$", name)
+        out.append([ticker[1].replace(".", "-").replace("/", "-") if ticker and tag[1] == "ST" else "",
+                    re.sub(r"\s*\([^()]*\)$", "", name) if ticker else name, side, iso(day),
+                    MIDS[bisect.bisect_right(LOWS, low) - 1], owner])
+    return out if rows else None
+
+
+def house(today):
+    """All House trade reports of this year, and of last year while its reports are still in the window."""
+    old = json.load(open(READ)) if os.path.exists(READ) else {}
+    done = old.get("reports", {}) if old.get("reader") == READER else {}
+    listed = {}
+    for year in sorted({today.year, (today - dt.timedelta(WINDOW)).year}):
+        body = get(f"{CLERK}financial-pdfs/{year}FD.zip")
+        if body is None:
+            if year == today.year and today.month == 1:            # the new year's file appears with its first report
+                continue
+            raise SystemExit(f"The House index for {year} is missing; reports.json was left unchanged.")
+        for x in ET.fromstring(zipfile.ZipFile(io.BytesIO(body)).read(f"{year}FD.xml")):
+            m = {c.tag: (c.text or "").strip() for c in x}
+            if m["FilingType"] == "P" and m["FilingDate"]:
+                listed[m["DocID"]] = {**m, "url": f"{CLERK}ptr-pdfs/{year}/{m['DocID']}.pdf"}
+
+    def one(doc):
+        if not doc.startswith("2"):                                # other numbers are scans of paper forms
+            return doc, None
+        body = get(listed[doc]["url"])
+        try:
+            return doc, read_pdf(body) if body else None
+        except Exception as e:                                     # one odd PDF must not stop the feed
+            print(f"{doc}: {type(e).__name__} {e}", file=sys.stderr)
+            return doc, None
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        done.update(pool.map(one, [d for d in listed if d not in done]))
+    done = {d: done[d] for d in sorted(listed)}
+    json.dump({"reader": READER, "reports": done}, open(READ + ".tmp", "w"), separators=(",", ":"))
+    os.replace(READ + ".tmp", READ)
+    for doc, m in listed.items():
+        yield {"id": doc, "key": f"{m['StateDst'][:2]} {m['Last']}".lower(), "who": dotted(f"{m['First']} {m['Last']}"), "office": "House",
+               "role": "House, " + STATES.get(m["StateDst"][:2], m["StateDst"]).replace("_", " "), "pub": iso(m["FilingDate"]),
+               "url": m["url"], "unread": done[doc] is None, "rows": done[doc] or []}
+
+
+def executive(today):
+    """Trade reports (Form 278-T) of the president, the cabinet and other senior officials."""
+    groups = collections.defaultdict(list)
+    for r in uf.load_trades(None):
+        if r["source_kind"] == "278-T":
+            groups[r["official_name"], r["source_filing_url"]].append(r)
+    for (name, url), rs in groups.items():
+        last, _, first = name.partition(", ")
+        title, agency = rs[0]["official_title"], rs[0]["agency"]
+        boss = name.startswith("Trump, Donald J")
+        full = title if len(title) > 22 or "Secretary of" in title or title == "Attorney General" else f"{title}, {agency}"
+        yield {"id": re.search(r"Index/([0-9A-F]{32})", url)[1], "key": name.lower(), "who": "Donald Trump" if boss else dotted(f"{first} {last}"),
+               "office": "President" if boss else "Cabinet", "role": "President" if boss else full, "pub": rs[0]["pub"],
+               "url": uf.urllib.parse.quote(url, safe=":/$%+()"), "unread": False,
+               "rows": [[r["t"], r["description"], "buy" if r["type"] == "Purchase" else "sell" if r["type"].startswith("Sale") else "swap",
+                         r["date"], r["mid"], ""] for r in rs]}
+
+
+def stocks(report, names):
+    """One entry per stock and side: the largest trade, or the latest of equals."""
+    best = {}
+    for t, _, side, day, mid, owner in report["rows"]:
+        if not t or side == "swap":
+            continue
+        day = day if day and day <= report["pub"] else ""
+        b = best.setdefault((t, side), [t, names[t], side, day, mid, owner])
+        if (mid, day) > (b[4], b[3]):
+            b[3:5] = [day, mid]
+        if owner != b[5]:
+            b[5] = ""
+    return sorted(best.values(), key=lambda x: (x[2], -x[4], x[0]))
+
+
+def main():
+    today = dt.datetime.now(dt.timezone.utc).date()
+    base = json.load(open(os.path.join(HERE, "feed.json")))
+    since = (today - dt.timedelta(WINDOW)).isoformat()
+    year = f"{today.year if today.month > 1 else today.year - 1}-01-01"      # in January the counts still cover last year
+    reports = [r for r in [*house(today), *executive(today)] if r["pub"] >= min(since, year)]
+    for r in reports:
+        lags = [days(d, r["pub"]) for *_, d, _, _ in r["rows"] if d and 0 <= days(d, r["pub"]) < 3650]
+        r["lag"] = int(st.median(lags) + .5) if lags else None
+    reports.sort(key=lambda r: (r["pub"], r["id"]), reverse=True)
+
+    shown = [r for r in reports if r["pub"] >= since]
+    votes = collections.defaultdict(collections.Counter)
+    for r in reports:
+        for t, n, *_ in r["rows"]:
+            if t:
+                votes[t][n] += 1 if n.isupper() else 1000
+    prices = uf.load_prices({x[0] for r in shown for x in r["rows"] if x[0]} | {"SPY"}, "reports", 0.12)
+    cal = [d[0] for d in prices["SPY"]["d"]]
+    names = {t: ((prices.get(t) or {}).get("name") or v.most_common(1)[0][0])[:48] for t, v in votes.items()}
+    opens = {t: {d[0]: d[1] for d in v["d"]} for t, v in prices.items()}
+
+    people = collections.OrderedDict()
+    for r in reports:
+        p = people.setdefault(r["key"], {"who": r["who"], "role": r["role"], "office": r["office"], "n": 0, "last": r["pub"], "lags": []})
+        p["n"] += r["pub"] >= year
+        if r["lag"] is not None:
+            p["lags"].append(r["lag"])
+    out = []
+    for r in shown:
+        i = bisect.bisect_right(cal, r["pub"])
+        trades = [x + [round(o, 2) if i < len(cal) and (o := opens.get(x[0], {}).get(cal[i])) else None] for x in stocks(r, names)]
+        out.append({"id": r["id"], "who": people[r["key"]]["who"], "role": r["role"], "office": r["office"], "pub": r["pub"], "url": r["url"],
+                    "unread": r["unread"], "lag": r["lag"], "other": sum(not x[0] or x[2] == "swap" for x in r["rows"]), "trades": trades})
+    counted = [r for r in reports if r["pub"] >= year]
+    feed = {"version": 2, "generated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "since": since, "year": int(year[:4]),
+            "total": len(counted), "readable": sum(r["lag"] is not None for r in counted),
+            "typical": {o: int(st.median([r["lag"] for r in counted if r["office"] == o and r["lag"] is not None]) + .5) for o in ("House", "Cabinet", "President")},
+            "people": [{**{k: v for k, v in p.items() if k != "lags"}, "lag": int(st.median(p["lags"]) + .5) if p["lags"] else None} for p in people.values()],
+            "scores": base["scores"], "history": base["history"], "reports": out}
+    if len({p["who"] for p in feed["people"]}) != len(people):
+        raise SystemExit("Two people share a name; reports.json was left unchanged.")
+    if len(out) < 40 or feed["readable"] < .7 * feed["total"]:
+        raise SystemExit("Result looks incomplete; reports.json was left unchanged.")
+    json.dump(feed, open(OUT + ".tmp", "w"), separators=(",", ":"), ensure_ascii=False)
+    os.replace(OUT + ".tmp", OUT)
+    print(feed["total"], "reports,", feed["readable"], "readable,", len(people), "people; typical delay", feed["typical"])
+    print(len(out), "since", since, "with", sum(len(r["trades"]) for r in out), "stocks")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,7 +1,7 @@
 name: Update feed
 on:
   schedule:
-    - cron: "17 11 * * *"
+    - cron: "17 11,17,22 * * *"
   workflow_dispatch:
 permissions:
   contents: write
@@ -12,14 +12,17 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - run: python3 -I update_feed.py feed.json
-      - name: Commit if anything but the timestamp changed
+      - run: pip install --quiet pdfplumber==0.11.11
+      - run: python3 update_feed.py feed.json
+      - run: python3 reports.py reports.json
+      - name: Commit what changed besides the timestamp
         run: |
-          strip='import json,sys; d=json.load(sys.stdin); d.pop("generated"); print(json.dumps(d,sort_keys=True))'
-          if cmp -s <(git show HEAD:feed.json | python3 -c "$strip") <(python3 -c "$strip" < feed.json); then
-            echo "No change"; exit 0
-          fi
+          strip='import json,sys; d=json.load(sys.stdin); d.pop("generated",None); print(json.dumps(d,sort_keys=True))'
+          for f in feed.json reports.json house.json; do
+            cmp -s <(git show HEAD:$f | python3 -c "$strip") <(python3 -c "$strip" < $f) || git add $f
+          done
+          if git diff --cached --quiet; then echo "No change"; exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "Update feed" feed.json
+          git commit -m "Update feed"
           git push
