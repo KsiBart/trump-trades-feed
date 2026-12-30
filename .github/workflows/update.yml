@@ -9,7 +9,7 @@ concurrency: update-feed
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - run: pip install --quiet pdfplumber==0.11.11
@@ -18,7 +18,7 @@ jobs:
       - name: Commit what changed besides the timestamp
         run: |
           strip='import json,sys; d=json.load(sys.stdin); d.pop("generated",None); print(json.dumps(d,sort_keys=True))'
-          for f in feed.json reports.json house.json; do
+          for f in feed.json reports.json house.json details.json; do
             cmp -s <(git show HEAD:$f | python3 -c "$strip") <(python3 -c "$strip" < $f) || git add $f
           done
           if git diff --cached --quiet; then echo "No change"; exit 0; fi

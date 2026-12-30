@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import update_feed as uf
+import update_feed as uf, details
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "reports.json")
 READ = os.path.join(HERE, "house.json")            # House reports already read, so each PDF is fetched once
@@ -136,7 +136,7 @@ def house(today):
     json.dump({"reader": READER, "reports": done}, open(READ + ".tmp", "w"), separators=(",", ":"))
     os.replace(READ + ".tmp", READ)
     for doc, m in listed.items():
-        yield {"id": doc, "key": f"{m['StateDst'][:2]} {m['Last']}".lower(), "who": dotted(f"{m['First']} {m['Last']}"), "office": "House",
+        yield {"id": doc, "key": f"{m['StateDst'][:2]} {m['Last']}".lower(), "who": dotted(f"{m['First']} {m['Last']}"), "office": "House", "seat": m["StateDst"],
                "role": "House, " + STATES.get(m["StateDst"][:2], m["StateDst"]).replace("_", " "), "pub": iso(m["FilingDate"]),
                "url": m["url"], "unread": done[doc] is None, "rows": done[doc] or []}
 
@@ -168,10 +168,19 @@ def stocks(report, names):
         day = day if day and day <= report["pub"] else ""
         b = best.setdefault((t, side), [t, names[t], side, day, mid, owner])
         if (mid, day) > (b[4], b[3]):
-            b[3:5] = [day, mid]
-        if owner != b[5]:
-            b[5] = ""
+            b[3:6] = [day, mid, owner]                          # whose trade it was belongs to that trade
     return sorted(best.values(), key=lambda x: (x[2], -x[4], x[0]))
+
+
+def since_public(trades, entry, prices, opens, cal):
+    """Equal parts of every stock bought, from the first open after the report to the latest price, against the S&P 500."""
+    if entry >= len(cal):
+        return None
+    ends = {t: v["d"][-1][2] for t, v in prices.items() if v["d"] and v["d"][-1][0] == cal[-1]}
+    gains = [100 * (ends[t] / o - 1) for t, _, side, *_, o in trades if side == "buy" and o and t in ends]
+    if not gains:
+        return None
+    return {"gain": round(sum(gains) / len(gains), 2), "market": round(100 * (ends["SPY"] / opens["SPY"][cal[entry]] - 1), 2), "n": len(gains), "to": cal[-1]}
 
 
 def main():
@@ -182,7 +191,7 @@ def main():
     reports = [r for r in [*house(today), *executive(today)] if r["pub"] >= min(since, year)]
     for r in reports:
         lags = [days(d, r["pub"]) for *_, d, _, _ in r["rows"] if d and 0 <= days(d, r["pub"]) < 3650]
-        r["lag"] = int(st.median(lags) + .5) if lags else None
+        r["lag"], r["lags"] = (int(st.median(lags) + .5), [min(lags), max(lags)]) if lags else (None, None)
     reports.sort(key=lambda r: (r["pub"], r["id"]), reverse=True)
 
     shown = [r for r in reports if r["pub"] >= since]
@@ -198,7 +207,7 @@ def main():
 
     people = collections.OrderedDict()
     for r in reports:
-        p = people.setdefault(r["key"], {"who": r["who"], "role": r["role"], "office": r["office"], "n": 0, "last": r["pub"], "lags": []})
+        p = people.setdefault(r["key"], {"who": r["who"], "role": r["role"], "office": r["office"], "n": 0, "last": r["pub"], "lags": [], "seat": r.get("seat")})
         p["n"] += r["pub"] >= year
         if r["lag"] is not None:
             p["lags"].append(r["lag"])
@@ -207,13 +216,25 @@ def main():
         i = bisect.bisect_right(cal, r["pub"])
         trades = [x + [round(o, 2) if i < len(cal) and (o := opens.get(x[0], {}).get(cal[i])) else None] for x in stocks(r, names)]
         out.append({"id": r["id"], "who": people[r["key"]]["who"], "role": r["role"], "office": r["office"], "pub": r["pub"], "url": r["url"],
-                    "unread": r["unread"], "lag": r["lag"], "other": sum(not x[0] or x[2] == "swap" for x in r["rows"]), "trades": trades})
+                    "unread": r["unread"], "lag": r["lag"], "lags": r["lags"], "other": sum(not x[0] or x[2] == "swap" for x in r["rows"]), "trades": trades,
+                    "since": since_public(trades, i, prices, opens, cal)})
+    traders = collections.defaultdict(set)
+    for r in out:
+        for t in r["trades"]:
+            traders[t[0]].add(r["who"])
+    known = details.load({t: names[t] for t in sorted(traders, key=lambda t: (-len(traders[t]), t)) if len(traders[t]) >= 3}, today,
+                         int(os.environ.get("LOOKUPS", 25)))
+    for p in people.values():
+        seat = p.pop("seat")
+        if seat and (m := details.find(known["members"], seat, p["who"])):
+            p.update(photo=m["photo"], party=m["party"], on=m["on"])
+    lobby = {t: [k["year"], *k["found"]] for t, k in sorted(known["lobbying"].items()) if t in traders and k["found"]}
     counted = [r for r in reports if r["pub"] >= year]
     feed = {"version": 2, "generated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "since": since, "year": int(year[:4]),
             "total": len(counted), "readable": sum(r["lag"] is not None for r in counted),
             "typical": {o: int(st.median([r["lag"] for r in counted if r["office"] == o and r["lag"] is not None]) + .5) for o in ("House", "Cabinet", "President")},
             "people": [{**{k: v for k, v in p.items() if k != "lags"}, "lag": int(st.median(p["lags"]) + .5) if p["lags"] else None} for p in people.values()],
-            "scores": base["scores"], "history": base["history"], "reports": out}
+            "lobbying": lobby, "scores": base["scores"], "history": base["history"], "reports": out}
     if len({p["who"] for p in feed["people"]}) != len(people):
         raise SystemExit("Two people share a name; reports.json was left unchanged.")
     if len(out) < 40 or feed["readable"] < .7 * feed["total"]:
