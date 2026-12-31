@@ -1,11 +1,16 @@
 # Officials' trades feed
 
-Stock trades that U.S. officials reported in public, as JSON. A job rebuilds it three times a day.
+Stock trades that U.S. officials reported in public, as JSON. A job rebuilds it every two hours on weekdays and three times a day at weekends (GitHub drops or delays some runs).
 
 - `reports.json`, made by `reports.py`: every trade report of the last 90 days by the president, the cabinet and other senior officials, and House members, with the days between trade and report.
 - `feed.json`, made by `update_feed.py` (Python standard library only): President Trump's reports, and how often groups of his past stock buys beat the S&P 500.
 - `details.json`: members' photos, parties and committees, and companies' lobbying spending, kept between runs.
 - `house.json`: House reports already read, so that each PDF is downloaded once.
+- `check.py`: compares the new files with the published ones and stops the job when something is missing or wrong.
+
+`people`, `typical`, `total` and `readable` cover the last 12 months; `year` is the year most of them lie in. Prices are fetched twice per trading day, after the open and after the close, and unchanged source files are not downloaded again.
+
+If one source fails, its last good data stays, the rest is published, and the run ends red. If a source really removed many reports, run the workflow by hand with `accept_smaller`.
 
 Sources:
 

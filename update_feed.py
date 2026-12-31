@@ -3,29 +3,63 @@
 Trades: Open Cabinet (MIT), parsed from OGE Form 278-T. Prices: Yahoo Finance.
 Run: python3 -I update_feed.py [output path]   (standard library only)
 """
-import bisect, collections, concurrent.futures, csv, datetime as dt, io, json, os, random, re
+import bisect, collections, concurrent.futures, csv, datetime as dt, hashlib, http.client, io, json, os, random, re
 import statistics as st, sys, time, urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+CACHE = os.path.join(HERE, ".cache")               # the workflow keeps this folder between runs
 OUT = sys.argv[1] if len(sys.argv) > 1 and __name__ == "__main__" else os.path.join(HERE, "..", "App", "Resources", "feed.json")
 RAW = "https://raw.githubusercontent.com/tbrown034/open-cabinet/main/"
 HORIZONS = {"7": 5, "30": 21, "90": 63}          # calendar days shown -> trading sessions
 LARGE = 75_000                                    # range midpoint: $50,001 and up
 MIN_BUYS = 20                                     # a filing counts for scoring from this many stocks
 FIRST_PRICE = dt.date(2026, 1, 1)
+# Symbols a report still uses although the stock trades under another one now. ANSS (Ansys, bought in 2025) belongs to a fund today.
+RENAMED = {"GE-V": "GE", "GEHCV": "GEHC", "SATSV": "ECHO", "FB": "META", "ANTM": "ELV", "BHGE": "BKR", "BK": "BNY", "MMC": "MRSH",
+           "NLOK": "GEN", "UTX": "RTX", "VSCO": "VSXY", "ANSS": ""}
 SUFFIX = re.compile(r"\b(INC|CORP|CORPORATION|CO|COMPANY|LTD|LIMITED|PLC|NEW|COM|HLDGS?|HOLDINGS?|GROUP|GRP|THE|CL|CLASS|A|F|REIT|DEL|DE|SA|NV|LP|TR|TRUST|COMMON|STOCK|SHS|ADR|SPONSORED|ORD|INTL|INTERNATIONAL)\b")
 
 
-def fetch(url, tries=4):
+def warn(text):
+    """A source failed and its last good data stays: publish anyway, but the workflow run ends red."""
+    print(f"::warning::{text}")
+    with open(os.path.join(HERE, "problems.tmp"), "a") as f:
+        f.write(text + "\n")
+
+
+def write(path, data):
+    """All or nothing, and never NaN or Infinity, which the app cannot read."""
+    text = json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+
+
+def fetch(url, tries=4, keep=False):
+    """Bytes, or None when the page does not exist. With keep, an unchanged big file is not downloaded again."""
+    headers, path = {"User-Agent": "Mozilla/5.0"}, os.path.join(CACHE, hashlib.sha256(url.encode()).hexdigest()[:16])
+    if keep and os.path.exists(path):
+        with open(path, "rb") as f:
+            tag, _, body = f.read().partition(b"\n")
+        headers["If-None-Match"] = tag.decode()
     for k in range(tries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=60) as r:
-                return r.read()
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
+                new = r.read()
+                if keep and r.headers.get("ETag"):
+                    os.makedirs(CACHE, exist_ok=True)
+                    with open(path + ".tmp", "wb") as f:
+                        f.write(r.headers["ETag"].encode() + b"\n" + new)
+                    os.replace(path + ".tmp", path)
+                return new
         except urllib.error.HTTPError as e:
+            if e.code == 304:
+                return body
             if e.code == 404:
                 return None
-        except OSError:
+            if e.code in (401, 403, 429):          # refused, or asked too often: stop, the next run tries again
+                break
+        except (OSError, http.client.HTTPException):
             pass
         time.sleep(2 * (k + 1) + random.random())
     raise SystemExit(f"Could not fetch {url}")
@@ -45,48 +79,73 @@ def published(url):
 
 def load_trades(only="Trump, Donald J."):
     """Rows of one official, or of all of them with None."""
-    text = fetch(RAW + "public/data/all-transactions.csv").decode()
+    text = fetch(RAW + "public/data/all-transactions.csv", keep=True).decode()
     lines = [l for l in io.StringIO(text) if not l.startswith("#")]
     rows = [r for r in csv.DictReader(lines) if only in (None, r["official_name"])]
     known, sec = collections.defaultdict(collections.Counter), {}
     for r in rows:
         if r["resolved_ticker"]:
             known[norm(r["description"])][r["resolved_ticker"]] += 1
-    for e in json.loads(fetch(RAW + "data/meta/sources/sec-company-tickers.json")).values():
+    for e in json.loads(fetch(RAW + "data/meta/sources/sec-company-tickers.json", keep=True)).values():
         sec.setdefault(norm(e["title"]), e["ticker"])
+    good = []
     for r in rows:
-        r["pub"] = published(r["source_filing_url"])
+        try:
+            r["pub"], r["mid"] = published(r["source_filing_url"]), int(float(r["amount_midpoint"] or 0))
+            if r["date"]:
+                dt.date.fromisoformat(r["date"])
+        except (TypeError, ValueError, OverflowError):
+            continue                               # one odd row must not stop the feed
+        good.append(r)
         n, t = norm(r["description"]), ""
         if r["instrument_type"] == "common_stock":
             t = r["resolved_ticker"] or (known[n].most_common(1)[0][0] if n in known else sec.get(n, ""))
-        r["t"] = t.replace(".", "-").upper()
-        r["mid"] = int(r["amount_midpoint"] or 0)
-    return rows
+        t = t.replace(".", "-").upper()
+        r["t"] = RENAMED.get(t, t)
+    if len(good) < .98 * len(rows) or not rows:
+        raise SystemExit(f"Only {len(good)} of {len(rows)} trades could be read.")
+    return good
 
 
-def load_prices(tickers, label="prices", allowed=0.05):
-    cache = os.path.join(HERE, ".cache", f"{label}-{dt.date.today()}.json")
-    if os.path.exists(cache):
-        return {k: v for k, v in json.load(open(cache)).items() if v}
+def price_slot(now):
+    """The last weekday 15:00 or 22:00 UTC: after the New York open, and after the close. Prices are fetched once per slot."""
+    slots = [dt.datetime.combine(now.date() - dt.timedelta(d), dt.time(h), dt.timezone.utc) for d in range(4) for h in (22, 15)]
+    return next(s for s in slots if s <= now and s.weekday() < 5).strftime("%Y-%m-%d-%H")
+
+
+def load_prices(tickers, allowed=0.05):
+    cache = os.path.join(CACHE, f"prices-{price_slot(dt.datetime.now(dt.timezone.utc))}.json")
+    kept = json.load(open(cache)) if os.path.exists(cache) else {}
+    failed = []
     a = int(time.mktime(FIRST_PRICE.timetuple()))
 
     def one(t):
-        body = fetch(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(t)}?period1={a}&period2={int(time.time())}&interval=1d")
         try:
-            j = json.loads(body)["chart"]["result"][0]
+            body = fetch(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(t)}?period1={a}&period2={int(time.time())}&interval=1d")
+        except SystemExit:
+            failed.append(t)
+            if len(failed) > 20:                   # the source is down, not a few tickers
+                raise
+            return t, None
+        try:
+            j = json.loads(body, parse_constant=lambda _: None)["chart"]["result"][0]
             q, adj = j["indicators"]["quote"][0], j["indicators"]["adjclose"][0]["adjclose"]
             days = [[time.strftime("%Y-%m-%d", time.gmtime(s)), o, c, x]
                     for s, o, c, x in zip(j["timestamp"], q["open"], q["close"], adj) if o and c and x]
             return t, {"name": j["meta"].get("longName"), "d": days}
-        except (TypeError, KeyError, IndexError):
+        except (TypeError, ValueError, KeyError, IndexError):
             return t, None
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        out = dict(pool.map(one, sorted(tickers)))
+        new = dict(pool.map(one, sorted(set(tickers) - set(kept))))
+    out = {t: kept[t] if t in kept else new[t] for t in tickers}
     missing = [t for t, v in out.items() if not v]
     if len(missing) > allowed * len(out) or "SPY" in missing:
-        raise SystemExit(f"{len(missing)} of {len(out)} prices missing; feed.json was left unchanged.")
-    os.makedirs(os.path.dirname(cache), exist_ok=True)
-    json.dump(out, open(cache, "w"))
+        raise SystemExit(f"{len(missing)} of {len(out)} prices missing.")
+    os.makedirs(CACHE, exist_ok=True)
+    write(cache, {**kept, **{t: v for t, v in new.items() if t not in failed}})
+    for f in os.listdir(CACHE):
+        if f.startswith("prices-") and f != os.path.basename(cache):
+            os.remove(os.path.join(CACHE, f))
     return {k: v for k, v in out.items() if v}
 
 
@@ -213,9 +272,7 @@ def main():
     if len(filings) < 5 or "30" not in scores["large"]:
         raise SystemExit("Result looks incomplete; feed.json was left unchanged.")
     os.makedirs(os.path.dirname(os.path.abspath(OUT)), exist_ok=True)
-    tmp = OUT + ".tmp"
-    json.dump(feed, open(tmp, "w"), separators=(",", ":"))
-    os.replace(tmp, OUT)
+    write(OUT, feed)
     print(json.dumps(scores, indent=1))
     for f in filings:
         print(f["published"], f["windowEnds"], len(f["trades"]), "bought", sum(t["buy"] for t in f["trades"]))

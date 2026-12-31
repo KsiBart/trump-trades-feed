@@ -1,20 +1,39 @@
 name: Update feed
 on:
-  schedule:
-    - cron: "17 11,17,22 * * *"
+  schedule:                                # GitHub drops or delays some runs, so there are more than the data needs
+    - cron: "23 */2 * * 1-5"
+    - cron: "23 3,11,19 * * 0,6"
   workflow_dispatch:
+    inputs:
+      accept_smaller:
+        description: Publish even if reports disappeared (only after checking that a source really removed them)
+        type: boolean
+        default: false
 permissions:
   contents: write
 concurrency: update-feed
+env:
+  ACCEPT_SMALLER: ${{ inputs.accept_smaller && '1' || '' }}
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: main                        # not the commit of the moment the run was queued
+      - uses: actions/cache/restore@v6     # prices and big source files, so that a run downloads only what is new
+        with:
+          path: .cache
+          key: sources-${{ github.run_id }}
+          restore-keys: sources-
       - run: pip install --quiet pdfplumber==0.11.11
-      - run: python3 update_feed.py feed.json
+      - name: President's feed (if it fails, the last one stays)
+        id: feed
+        continue-on-error: true
+        run: python3 update_feed.py feed.json && python3 check.py feed.json || { git checkout feed.json; exit 1; }
       - run: python3 reports.py reports.json
+      - run: python3 check.py feed.json reports.json
       - name: Commit what changed besides the timestamp
         run: |
           strip='import json,sys; d=json.load(sys.stdin); d.pop("generated",None); print(json.dumps(d,sort_keys=True))'
@@ -25,4 +44,20 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "Update feed"
-          git push
+          git checkout -- .                # files whose timestamp alone changed would block the rebase
+          for try in 1 2 3 4 5; do
+            git push && exit 0
+            sleep $((try * 5))
+            git pull --rebase -X theirs || git rebase --abort || true       # on a conflict the new data wins
+          done
+          exit 1
+      - uses: actions/cache/save@v6
+        if: always()
+        with:
+          path: .cache
+          key: sources-${{ github.run_id }}
+      - name: Turn red if a source failed (its last good data was published)
+        if: always()
+        run: |
+          if [ -s problems.tmp ]; then cat problems.tmp; exit 1; fi
+          [ "${{ steps.feed.outcome }}" = success ]

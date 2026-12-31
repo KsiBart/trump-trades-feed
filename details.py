@@ -9,6 +9,7 @@ import update_feed as uf
 FILE = os.path.join(uf.HERE, "details.json")
 CONGRESS = "https://unitedstates.github.io/congress-legislators/"
 LDA = "https://lda.gov/api/v1/filings/"
+LONGEST = 300                                     # seconds of lookups in one run
 PAUSE = 4.2                                       # LDA.gov allows 15 requests a minute without an account
 AGAIN = 21                                        # days before a company is looked up again; reports are quarterly
 CLIENTS = {"GOOGL": "Google LLC", "GOOG": "Google LLC", "META": "Meta Platforms", "BRK-B": "Berkshire Hathaway"}
@@ -20,7 +21,7 @@ def plain(name):
 
 def members():
     """'GA06' and 'GA mcbath' -> photo id, party, committees and last name. A name two members of a state share is left out."""
-    people, seats, names = (json.loads(uf.fetch(CONGRESS + f, 2)) for f in
+    people, seats, names = (json.loads(uf.fetch(CONGRESS + f, 2, keep=True)) for f in
                             ("legislators-current.json", "committee-membership-current.json", "committees-current.json"))
     title = {c["thomas_id"]: re.sub(r"^House (Permanent Select )?Committee on (the )?", "", c["name"]) for c in names
              if re.match(r"House (Permanent Select )?Committee on ", c["name"])}          # not the temporary ones, whose names fill a page
@@ -37,6 +38,22 @@ def members():
             out[f"{t['state']}{t['district']:02d}"] = m
         name = f"{t['state']} {m['last']}"         # district numbers change, and House members move to the Senate
         out[name] = None if name in out else m
+    return out
+
+
+def merged(old, new):
+    """The new list, plus members who left Congress: their reports stay in the feed for months."""
+    if sum(k[2] != " " for k in new) < 400:
+        raise ValueError("the list of members is not complete")
+    before = {m["photo"]: m for m in old.values() if m}
+    now = {m["photo"]: m for m in new.values() if m}
+    if sum(bool(m["on"]) for m in now.values()) < .5 * sum(bool(m["on"]) for m in before.values()):    # each new Congress starts without committees
+        for i, m in now.items():
+            m["on"] = m["on"] or before.get(i, m)["on"]
+    out = {**old, **new}
+    for k in old.keys() & new.keys():
+        if k[2] == " " and (not old[k] or not new[k] or old[k]["photo"] != new[k]["photo"]):
+            out[k] = None                          # two people of one name and state
     return out
 
 
@@ -80,25 +97,29 @@ def lobbying(name, ticker, year):
 
 
 def save(kept):
-    json.dump(kept, open(FILE + ".tmp", "w"), separators=(",", ":"), ensure_ascii=False)
-    os.replace(FILE + ".tmp", FILE)
+    uf.write(FILE, kept)
 
 
 def load(companies, today, limit):
     """companies: ticker -> name, most traded first. Looks up at most `limit` of those that are missing or old."""
     kept = json.load(open(FILE)) if os.path.exists(FILE) else {"members": {}, "lobbying": {}}
     try:
-        kept["members"] = members() or kept["members"]
+        kept["members"] = merged(kept["members"], members())
     except (SystemExit, Exception) as e:
-        print("Members not refreshed:", e, file=sys.stderr)
+        uf.warn(f"Members not refreshed: {type(e).__name__} {e}")
     year = today.year if today > dt.date(today.year, 5, 1) else today.year - 1        # the first quarter is reported by April 20
     old = (today - dt.timedelta(AGAIN)).isoformat()
-    due = [t for t in companies if (k := kept["lobbying"].get(t)) is None or k["year"] != year or k["read"] < old][:limit]
+    due = [t for t in companies if (k := kept["lobbying"].get(t)) is None or k["read"] < old][:limit]
+    start = time.monotonic()
     for t in due:
+        if time.monotonic() - start > LONGEST:
+            break
         try:
-            kept["lobbying"][t] = {"year": year, "read": today.isoformat(), "found": lobbying(companies[t], t, year)}
+            was, found = kept["lobbying"].get(t), lobbying(companies[t], t, year)
+            new = {"year": year, "found": found} if found or not was else was        # an empty answer erases nothing
+            kept["lobbying"][t] = {**new, "read": today.isoformat()}
         except (SystemExit, Exception) as e:
-            print("Lobbying stopped at", t, e, file=sys.stderr)
+            uf.warn(f"Lobbying stopped at {t}: {type(e).__name__} {e}")
             break
         save(kept)
     save(kept)

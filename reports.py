@@ -1,4 +1,5 @@
-"""Builds reports.json: every stock trade report of the president, the cabinet and the House this year.
+"""Builds reports.json: every stock trade report of the president, the cabinet and the House in the last 12 months.
+When a source fails, its part of the last reports.json stays; the workflow checks the result with check.py.
 
 House: yearly index and PDFs of the Clerk of the House, read by column position (pdfplumber).
 President and cabinet: Open Cabinet (MIT), parsed from OGE Form 278-T. Prices: Yahoo Finance.
@@ -16,9 +17,11 @@ OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "reports.json")
 READ = os.path.join(HERE, "house.json")            # House reports already read, so each PDF is fetched once
 READER = 1                                        # raise it when read_pdf changes, to read them all again
 CLERK = "https://disclosures-clerk.house.gov/public_disc/"
+YEAR = 365                                        # days of reports that count for people and typical delays
 WINDOW = 90                                       # days of reports whose trades the app and site show
 LOWS = [1, 1_001, 15_001, 50_001, 100_001, 250_001, 500_001, 1_000_001, 5_000_001, 25_000_001, 50_000_001]
 MIDS = [500, 8_000, 32_500, 75_000, 175_000, 375_000, 750_000, 3_000_000, 15_000_000, 37_500_000, 75_000_000]
+ACCEPT = bool(os.environ.get("ACCEPT_SMALLER"))   # set by hand after a source really removed reports
 STATES = dict(s.split(":") for s in (
     "AL:Alabama AK:Alaska AZ:Arizona AR:Arkansas CA:California CO:Colorado CT:Connecticut DE:Delaware FL:Florida GA:Georgia "
     "HI:Hawaii ID:Idaho IL:Illinois IN:Indiana IA:Iowa KS:Kansas KY:Kentucky LA:Louisiana ME:Maine MD:Maryland "
@@ -106,39 +109,57 @@ def read_pdf(data):
 
 
 def house(today):
-    """All House trade reports of this year, and of last year while its reports are still in the window."""
+    """All House trade reports of the last 12 months."""
+    start = (today - dt.timedelta(YEAR)).isoformat()
     old = json.load(open(READ)) if os.path.exists(READ) else {}
     done = old.get("reports", {}) if old.get("reader") == READER else {}
     listed = {}
-    for year in sorted({today.year, (today - dt.timedelta(WINDOW)).year}):
+    for year in range(int(start[:4]), today.year + 1):
         body = get(f"{CLERK}financial-pdfs/{year}FD.zip")
         if body is None:
             if year == today.year and today.month == 1:            # the new year's file appears with its first report
                 continue
-            raise SystemExit(f"The House index for {year} is missing; reports.json was left unchanged.")
+            raise SystemExit(f"The House index for {year} is missing.")
         for x in ET.fromstring(zipfile.ZipFile(io.BytesIO(body)).read(f"{year}FD.xml")):
             m = {c.tag: (c.text or "").strip() for c in x}
-            if m["FilingType"] == "P" and m["FilingDate"]:
+            if m.get("FilingType") != "P" or not m.get("DocID"):
+                continue
+            try:
+                m["pub"] = iso(m["FilingDate"])
+            except (KeyError, ValueError):                         # a wrong date in the index: left out until it is corrected
+                continue
+            if start <= m["pub"] <= today.isoformat():
                 listed[m["DocID"]] = {**m, "url": f"{CLERK}ptr-pdfs/{year}/{m['DocID']}.pdf"}
+    if len(listed) < .8 * len(old.get("reports", {})) and not ACCEPT:
+        raise SystemExit(f"The House index lists only {len(listed)} reports.")
+
+    later = set()
 
     def one(doc):
         if not doc.startswith("2"):                                # other numbers are scans of paper forms
             return doc, None
-        body = get(listed[doc]["url"])
         try:
-            return doc, read_pdf(body) if body else None
+            body = get(listed[doc]["url"]) or b""
+        except SystemExit:
+            body = b""
+        if not body.startswith(b"%PDF") or b"%%EOF" not in body[-2048:]:
+            later.add(doc)                                         # not there yet, or cut off: the next run tries again
+            return doc, None
+        try:
+            return doc, read_pdf(body)
         except Exception as e:                                     # one odd PDF must not stop the feed
             print(f"{doc}: {type(e).__name__} {e}", file=sys.stderr)
             return doc, None
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         done.update(pool.map(one, [d for d in listed if d not in done]))
     done = {d: done[d] for d in sorted(listed)}
-    json.dump({"reader": READER, "reports": done}, open(READ + ".tmp", "w"), separators=(",", ":"))
-    os.replace(READ + ".tmp", READ)
+    uf.write(READ, {"reader": READER, "reports": {d: r for d, r in done.items() if d not in later}})
+    if later:
+        print(len(later), "House reports could not be downloaded yet")
     for doc, m in listed.items():
         yield {"id": doc, "key": f"{m['StateDst'][:2]} {m['Last']}".lower(), "who": dotted(f"{m['First']} {m['Last']}"), "office": "House", "seat": m["StateDst"],
-               "role": "House, " + STATES.get(m["StateDst"][:2], m["StateDst"]).replace("_", " "), "pub": iso(m["FilingDate"]),
-               "url": m["url"], "unread": done[doc] is None, "rows": done[doc] or []}
+               "role": "House, " + STATES.get(m["StateDst"][:2], m["StateDst"]).replace("_", " "), "pub": m["pub"],
+               "url": m["url"], "unread": done[doc] is None, "rows": [[uf.RENAMED.get(t, t), *x] for t, *x in done[doc] or []]}
 
 
 def executive(today):
@@ -163,7 +184,7 @@ def stocks(report, names):
     """One entry per stock and side: the largest trade, or the latest of equals."""
     best = {}
     for t, _, side, day, mid, owner in report["rows"]:
-        if not t or side == "swap":
+        if not t or side == "swap" or mid <= 0:
             continue
         day = day if day and day <= report["pub"] else ""
         b = best.setdefault((t, side), [t, names[t], side, day, mid, owner])
@@ -183,41 +204,90 @@ def since_public(trades, entry, prices, opens, cal):
     return {"gain": round(sum(gains) / len(gains), 2), "market": round(100 * (ends["SPY"] / opens["SPY"][cal[entry]] - 1), 2), "n": len(gains), "to": cal[-1]}
 
 
-def main():
-    today = dt.datetime.now(dt.timezone.utc).date()
-    base = json.load(open(os.path.join(HERE, "feed.json")))
+def collect(today, last, start, since):
+    """All fresh reports, and the offices whose source failed and whose last published part stays."""
+    reports, kept = [], set()
+    for source, offices in ((house, {"House"}), (executive, {"President", "Cabinet"})):
+        try:
+            new = [r for r in source(today) if start <= r["pub"] <= today.isoformat()]
+            ids = {r["id"] for r in new}
+            before = {r["id"] for r in last["reports"] if r["office"] in offices and r["pub"] >= since}
+            if len(before - ids) > max(2, .1 * len(before)) and not ACCEPT:
+                raise ValueError(f"{len(before - ids)} of {len(before)} published reports are gone")
+            if not new or len(new) < .8 * sum(p["n"] for p in last["people"] if p["office"] in offices and p["last"] >= start) and not ACCEPT:
+                raise ValueError(f"only {len(new)} reports")
+            reports += new
+        except (SystemExit, Exception) as e:
+            uf.warn(f"{source.__name__.capitalize()} reports not refreshed: {type(e).__name__} {e}")
+            kept |= offices
+    if not reports:
+        raise SystemExit("No source answered; reports.json was left unchanged.")
+    return reports, kept
+
+
+def main(today=None):
+    today = today or dt.datetime.now(dt.timezone.utc).date()
+    with open(os.path.join(HERE, "feed.json")) as f:
+        base = json.load(f)
+    with open(os.path.join(HERE, "reports.json")) as f:            # the last published feed
+        last = json.load(f)
     since = (today - dt.timedelta(WINDOW)).isoformat()
-    year = f"{today.year if today.month > 1 else today.year - 1}-01-01"      # in January the counts still cover last year
-    reports = [r for r in [*house(today), *executive(today)] if r["pub"] >= min(since, year)]
+    start = (today - dt.timedelta(YEAR)).isoformat()
+    reports, kept = collect(today, last, start, since)
     for r in reports:
         lags = [days(d, r["pub"]) for *_, d, _, _ in r["rows"] if d and 0 <= days(d, r["pub"]) < 3650]
         r["lag"], r["lags"] = (int(st.median(lags) + .5), [min(lags), max(lags)]) if lags else (None, None)
     reports.sort(key=lambda r: (r["pub"], r["id"]), reverse=True)
 
     shown = [r for r in reports if r["pub"] >= since]
+    stays = [r for r in last["reports"] if r["office"] in kept and r["pub"] >= since]
     votes = collections.defaultdict(collections.Counter)
     for r in reports:
         for t, n, *_ in r["rows"]:
             if t:
                 votes[t][n] += 1 if n.isupper() else 1000
-    prices = uf.load_prices({x[0] for r in shown for x in r["rows"] if x[0]} | {"SPY"}, "reports", 0.12)
-    cal = [d[0] for d in prices["SPY"]["d"]]
-    names = {t: ((prices.get(t) or {}).get("name") or v.most_common(1)[0][0])[:48] for t, v in votes.items()}
+    for r in stays:
+        for t, n, *_ in r["trades"]:
+            votes[t][n] += 1
+    try:
+        prices = uf.load_prices({x[0] for r in shown for x in r["rows"] if x[0]} | {x[0] for r in stays for x in r["trades"]} | {"SPY"}, 0.12)
+        cal = [d[0] for d in prices["SPY"]["d"]]
+    except (SystemExit, Exception) as e:
+        uf.warn(f"Prices not refreshed: {type(e).__name__} {e}")
+        prices, cal = {}, []
+    was = {r["id"]: r for r in last["reports"]}                    # its prices fill the gaps
+    known_names = {x[0]: x[1] for r in last["reports"] for x in r["trades"]} if not prices else {}
+    names = {t: ((prices.get(t) or {}).get("name") or known_names.get(t) or v.most_common(1)[0][0])[:48] for t, v in votes.items()}
     opens = {t: {d[0]: d[1] for d in v["d"]} for t, v in prices.items()}
 
     people = collections.OrderedDict()
+    taken = {}                                                     # name -> key: the app tells people apart by name
     for r in reports:
+        if r["key"] not in people:
+            other = taken.setdefault(r["who"], r["key"])
+            if other != r["key"] and r["office"] == people[other]["office"] == "House":        # namesakes from two states
+                r["who"] += f" ({r['seat'][:2]})"
+                taken[r["who"]] = r["key"]
+            else:                                                  # one person who changed office
+                r["key"] = other
         p = people.setdefault(r["key"], {"who": r["who"], "role": r["role"], "office": r["office"], "n": 0, "last": r["pub"], "lags": [], "seat": r.get("seat")})
-        p["n"] += r["pub"] >= year
+        p["n"] += 1
         if r["lag"] is not None:
             p["lags"].append(r["lag"])
     out = []
-    for r in shown:
-        i = bisect.bisect_right(cal, r["pub"])
-        trades = [x + [round(o, 2) if i < len(cal) and (o := opens.get(x[0], {}).get(cal[i])) else None] for x in stocks(r, names)]
+    for r in [*shown, *stays]:
+        i, before, fresh = bisect.bisect_right(cal, r["pub"]), was.get(r["id"], {"trades": [], "since": None}), "rows" in r
+        paid = {(x[0], x[2]): x[6] for x in before["trades"]}
+        trades = [[*x, (round(o, 2) if i < len(cal) and (o := opens.get(x[0], {}).get(cal[i])) else None) or paid.get((x[0], x[2])) or None]
+                  for x in (stocks(r, names) if fresh else [x[:6] for x in r["trades"]])]
+        gains = since_public(trades, i, prices, opens, cal) or before["since"]
+        if not fresh:
+            out.append({**r, "trades": trades, "since": gains})
+            continue
         out.append({"id": r["id"], "who": people[r["key"]]["who"], "role": r["role"], "office": r["office"], "pub": r["pub"], "url": r["url"],
                     "unread": r["unread"], "lag": r["lag"], "lags": r["lags"], "other": sum(not x[0] or x[2] == "swap" for x in r["rows"]), "trades": trades,
-                    "since": since_public(trades, i, prices, opens, cal)})
+                    "since": gains})
+    out.sort(key=lambda r: (r["pub"], r["id"]), reverse=True)
     traders = collections.defaultdict(set)
     for r in out:
         for t in r["trades"]:
@@ -226,22 +296,26 @@ def main():
                          int(os.environ.get("LOOKUPS", 25)))
     for p in people.values():
         seat = p.pop("seat")
-        if seat and (m := details.find(known["members"], seat, p["who"])):
+        if seat and (m := details.find(known["members"], seat, p["who"].split(" (")[0])):
             p.update(photo=m["photo"], party=m["party"], on=m["on"])
     lobby = {t: [k["year"], *k["found"]] for t, k in sorted(known["lobbying"].items()) if t in traders and k["found"]}
-    counted = [r for r in reports if r["pub"] >= year]
-    feed = {"version": 2, "generated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "since": since, "year": int(year[:4]),
-            "total": len(counted), "readable": sum(r["lag"] is not None for r in counted),
-            "typical": {o: int(st.median([r["lag"] for r in counted if r["office"] == o and r["lag"] is not None]) + .5) for o in ("House", "Cabinet", "President")},
-            "people": [{**{k: v for k, v in p.items() if k != "lags"}, "lag": int(st.median(p["lags"]) + .5) if p["lags"] else None} for p in people.values()],
+    same = [p for p in last["people"] if p["office"] in kept and p["last"] >= start and p["who"] not in taken]
+    carried = sum(p["n"] for p in same)
+    typical = {}
+    for o in ("House", "Cabinet", "President"):
+        lags = [r["lag"] for r in reports if r["office"] == o and r["lag"] is not None]
+        typical[o] = int(st.median(lags) + .5) if lags else last["typical"][o]
+    listed = [{**{k: v for k, v in p.items() if k != "lags"}, "lag": int(st.median(p["lags"]) + .5) if p["lags"] else None} for p in people.values()]
+    feed = {"version": 2, "generated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "since": since,
+            "year": (today - dt.timedelta(YEAR // 2)).year,        # the year most of the last 12 months lies in
+            "total": len(reports) + carried,
+            "readable": sum(r["lag"] is not None for r in reports) + round(carried * last["readable"] / last["total"]),
+            "typical": typical, "people": sorted([*listed, *same], key=lambda p: p["last"], reverse=True),
             "lobbying": lobby, "scores": base["scores"], "history": base["history"], "reports": out}
-    if len({p["who"] for p in feed["people"]}) != len(people):
-        raise SystemExit("Two people share a name; reports.json was left unchanged.")
     if len(out) < 40 or feed["readable"] < .7 * feed["total"]:
         raise SystemExit("Result looks incomplete; reports.json was left unchanged.")
-    json.dump(feed, open(OUT + ".tmp", "w"), separators=(",", ":"), ensure_ascii=False)
-    os.replace(OUT + ".tmp", OUT)
-    print(feed["total"], "reports,", feed["readable"], "readable,", len(people), "people; typical delay", feed["typical"])
+    uf.write(OUT, feed)
+    print(feed["total"], "reports,", feed["readable"], "readable,", len(feed["people"]), "people; typical delay", feed["typical"])
     print(len(out), "since", since, "with", sum(len(r["trades"]) for r in out), "stocks")
 
 
