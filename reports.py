@@ -193,15 +193,20 @@ def stocks(report, names):
     return sorted(best.values(), key=lambda x: (x[2], -x[4], x[0]))
 
 
-def since_public(trades, entry, prices, opens, cal):
-    """Equal parts of every stock bought, from the first open after the report to the latest price, against the S&P 500."""
+def since_public(trades, entry, prices, cal):
+    """Equal parts of every stock bought, from the first open after the report to the latest price, against the S&P 500.
+    Dividends count, as in update_feed.score, so that both give the same figure for the same days."""
     if entry >= len(cal):
         return None
-    ends = {t: v["d"][-1][2] for t, v in prices.items() if v["d"] and v["d"][-1][0] == cal[-1]}
-    gains = [100 * (ends[t] / o - 1) for t, _, side, *_, o in trades if side == "buy" and o and t in ends]
+
+    def change(t):
+        days = (prices.get(t) or {}).get("d")
+        a = next((d for d in days if d[0] == cal[entry]), None) if days and days[-1][0] == cal[-1] else None
+        return 100 * (days[-1][3] / (a[1] * a[3] / a[2]) - 1) if a else None
+    gains = [g for t, _, side, *_ in trades if side == "buy" and (g := change(t)) is not None]
     if not gains:
         return None
-    return {"gain": round(sum(gains) / len(gains), 2), "market": round(100 * (ends["SPY"] / opens["SPY"][cal[entry]] - 1), 2), "n": len(gains), "to": cal[-1]}
+    return {"gain": round(sum(gains) / len(gains), 2), "market": round(change("SPY"), 2), "n": len(gains), "to": cal[-1]}
 
 
 def collect(today, last, start, since):
@@ -280,7 +285,7 @@ def main(today=None):
         paid = {(x[0], x[2]): x[6] for x in before["trades"]}
         trades = [[*x, (round(o, 2) if i < len(cal) and (o := opens.get(x[0], {}).get(cal[i])) else None) or paid.get((x[0], x[2])) or None]
                   for x in (stocks(r, names) if fresh else [x[:6] for x in r["trades"]])]
-        gains = since_public(trades, i, prices, opens, cal) or before["since"]
+        gains = since_public(trades, i, prices, cal) or before["since"]
         if not fresh:
             out.append({**r, "trades": trades, "since": gains})
             continue
